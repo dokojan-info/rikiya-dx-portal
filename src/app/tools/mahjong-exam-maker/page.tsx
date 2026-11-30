@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, ReactNode } from "react";
+import { describeScoreConflict, describeScoreWarnings } from "@/utils/mahjongScoreRules";
 import Header from "@/components/Header";
 import Footer from "@/components/Footer";
 import { Plus, Trash2, Printer, Sparkles, ChevronDown, ChevronUp } from "lucide-react";
@@ -31,13 +32,14 @@ type QuestionGroup = {
   minHan: number;
   maxHan: number;
   scoreWaitTypes: ("tanki" | "nobetan" | "ryanmen" | "shanpon")[];
+  scoreNakiMode: "none" | "random" | "required";
   scoreNakiTypes: ("chi" | "pon" | "minkan" | "ankan")[];
   // 小問
   subQuestions: SubQuestion[];
 };
 
 const WAIT_TITLE = "以下に示した手牌の待ち牌を全て答えよ。";
-const SCORE_TITLE = "以下の手牌の和了点を申告通りに算用数字で答えよ。 ※ドラ、積み棒、リーチは考慮しないこと。";
+const SCORE_TITLE = "以下の手牌の和了点を申告通りに算用数字で答えよ。 ※東場・南家（子）とし、ドラ、積み棒、リーチは考慮しないこと。";
 
 // idはmahjongGenerator.ts側の判定に使うriichiライブラリの正式名、labelは画面表示用
 // (「タンヤオ」はライブラリ内部名が「断么九」のため、id/labelを分けている)
@@ -94,7 +96,17 @@ const defaultGroupSettings = (type: "wait" | "score"): Omit<QuestionGroup, "id" 
   presetLevel: 1,
   minWaits: 1, maxWaits: 3, chinitsu: false, allow4tiles: false,
   yakuFilter: ["平和", "七対子"], yakuFilterMode: "or", minFu: 0, maxFu: 999, minHan: 1, maxHan: 3,
-  scoreWaitTypes: ["tanki", "ryanmen", "shanpon", "nobetan"], scoreNakiTypes: [],
+  scoreWaitTypes: ["tanki", "ryanmen", "shanpon", "nobetan"], scoreNakiMode: "random", scoreNakiTypes: [],
+});
+
+// 点数計算カスタム設定 → 生成オプション
+const scoreCustomOptions = (g: QuestionGroup) => ({
+  mode: "custom" as const, presetLevel: 1 as const,
+  yakuFilter: g.yakuFilter, yakuFilterMode: g.yakuFilterMode, minFu: g.minFu, maxFu: g.maxFu,
+  minHan: g.minHan, maxHan: g.maxHan,
+  waitTypes: g.scoreWaitTypes,
+  nakiMode: g.scoreNakiMode === "required" && g.scoreNakiTypes.length === 0 ? "none" as const : g.scoreNakiMode,
+  scoreNakiTypes: g.scoreNakiMode === "required" ? g.scoreNakiTypes : [],
 });
 
 // 123m -> 1m2m3m に変換
@@ -204,12 +216,7 @@ export default function MahjongExamMaker() {
       } else {
         const options = group.settingMode === "preset"
           ? gen.scorePresetToOptions(group.presetLevel)
-          : {
-              mode: "custom" as const, presetLevel: 1 as const,
-              yakuFilter: group.yakuFilter, yakuFilterMode: group.yakuFilterMode, minFu: group.minFu, maxFu: group.maxFu,
-              minHan: group.minHan, maxHan: group.maxHan,
-              waitTypes: group.scoreWaitTypes, scoreNakiTypes: group.scoreNakiTypes,
-            };
+          : scoreCustomOptions(group);
         const problem = gen.generateScoreProblem(options);
         setGroups(prev => prev.map(g =>
           g.id === group.id
@@ -219,7 +226,7 @@ export default function MahjongExamMaker() {
       }
     } catch (e) {
       console.error("生成に失敗しました:", e);
-      alert("条件を満たす問題が生成できませんでした。設定を変更してお試しください。");
+      alert(e instanceof Error && e.message ? e.message : "条件を満たす問題が生成できませんでした。設定を変更してお試しください。");
     } finally {
       setGeneratingGroupId("");
     }
@@ -244,8 +251,8 @@ export default function MahjongExamMaker() {
   const scorePresetLabel = (level: number) => {
     switch (level) {
       case 1: return "平和 / 七対子 ツモ or ロン";
-      case 2: return "70符以下";
-      case 3: return "80符以上 / 2翻以下";
+      case 2: return "70符以下 / 鳴きあり";
+      case 3: return "80符以上 / 2翻以下 / 槓子あり";
       default: return "";
     }
   };
@@ -514,32 +521,54 @@ export default function MahjongExamMaker() {
                                     })}
                                   </div>
                                 </div>
-                                <div className="space-y-1">
-                                  <label className="text-[10px] font-bold text-slate-500 block">必須含める鳴き（指定した場合必ず出現）</label>
-                                  <div className="flex flex-wrap gap-2">
-                                    {[
-                                      { id: "chi", label: "チー" },
-                                      { id: "pon", label: "ポン" },
-                                      { id: "minkan", label: "明槓" },
-                                      { id: "ankan", label: "暗槓" }
-                                    ].map(naki => {
-                                      const isSelected = group.scoreNakiTypes?.includes(naki.id as "chi" | "pon" | "minkan" | "ankan") ?? false;
-                                      return (
-                                        <label key={naki.id} className="flex items-center gap-1.5 cursor-pointer">
-                                          <input type="checkbox" checked={isSelected}
-                                            onChange={(e) => {
-                                              const current = group.scoreNakiTypes || [];
-                                              const newTypes = e.target.checked 
-                                                ? [...current, naki.id] 
-                                                : current.filter(t => t !== naki.id);
-                                              updateGroup(group.id, { scoreNakiTypes: newTypes as ("chi" | "pon" | "minkan" | "ankan")[] });
-                                            }}
-                                            className="w-3.5 h-3.5 rounded border-slate-300 text-emerald-600" />
-                                          <span className="text-xs text-slate-700">{naki.label}</span>
-                                        </label>
-                                      );
-                                    })}
+                                <div className="space-y-1.5">
+                                  <label className="text-[10px] font-bold text-slate-500 block">鳴き</label>
+                                  <div className="flex gap-1">
+                                    {([
+                                      { id: "none", label: "門前のみ" },
+                                      { id: "random", label: "おまかせ" },
+                                      { id: "required", label: "指定する" },
+                                    ] as const).map(m => (
+                                      <button key={m.id}
+                                        onClick={() => updateGroup(group.id, { scoreNakiMode: m.id })}
+                                        className={`px-2 py-0.5 rounded text-[10px] font-medium border transition-all ${
+                                          group.scoreNakiMode === m.id ? "bg-emerald-100 border-emerald-400 text-emerald-700" : "bg-white border-slate-200 text-slate-400 hover:border-slate-300"
+                                        }`}>
+                                        {m.label}
+                                      </button>
+                                    ))}
                                   </div>
+                                  <p className="text-[10px] text-slate-400">
+                                    {group.scoreNakiMode === "none" && "鳴きなしの手牌を出題します（役で必要な暗槓のみ含みます）。"}
+                                    {group.scoreNakiMode === "random" && "チー・ポン・明槓・暗槓を0〜3個ランダムに混ぜます。鳴く相手（横向きの位置）もランダムです。"}
+                                    {group.scoreNakiMode === "required" && "指定した鳴きを必ず含めます（それ以外の面子は門前）。"}
+                                  </p>
+                                  {group.scoreNakiMode === "required" && (
+                                    <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                                      {([
+                                        { id: "chi", label: "チー" },
+                                        { id: "pon", label: "ポン" },
+                                        { id: "minkan", label: "明槓" },
+                                        { id: "ankan", label: "暗槓" },
+                                      ] as const).map(naki => {
+                                        const count = group.scoreNakiTypes.filter(t => t === naki.id).length;
+                                        const total = group.scoreNakiTypes.length;
+                                        const setCount = (n: number) => updateGroup(group.id, {
+                                          scoreNakiTypes: [...group.scoreNakiTypes.filter(t => t !== naki.id), ...Array(n).fill(naki.id)],
+                                        });
+                                        return (
+                                          <div key={naki.id} className="flex items-center gap-1">
+                                            <span className="text-xs text-slate-700 w-7">{naki.label}</span>
+                                            <button onClick={() => setCount(count - 1)} disabled={count === 0}
+                                              className="w-5 h-5 rounded border border-slate-200 bg-white text-xs text-slate-600 disabled:opacity-30">−</button>
+                                            <span className="w-4 text-center text-xs font-bold tabular-nums text-slate-700">{count}</span>
+                                            <button onClick={() => setCount(count + 1)} disabled={total >= 4}
+                                              className="w-5 h-5 rounded border border-slate-200 bg-white text-xs text-slate-600 disabled:opacity-30">＋</button>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
                                 </div>
                               </div>
                             )}
@@ -547,10 +576,30 @@ export default function MahjongExamMaker() {
                         )}
                       </div>
 
+                      {/* 生成できない設定の理由・注意 */}
+                      {!isWait(group) && group.settingMode === "custom" && (() => {
+                        const o = scoreCustomOptions(group);
+                        const conflict = describeScoreConflict(o);
+                        const warnings = conflict ? [] : describeScoreWarnings(o);
+                        if (!conflict && warnings.length === 0) return null;
+                        const hanIssue = /翻数の上限/.test(conflict ?? warnings.join(""));
+                        return (
+                          <div className={`mb-3 rounded-lg border px-3 py-2 text-xs leading-relaxed ${conflict ? "border-red-200 bg-red-50 text-red-700" : "border-amber-200 bg-amber-50 text-amber-800"}`}>
+                            {conflict ? <p>この設定では生成できません：{conflict}</p> : warnings.map((w, i) => <p key={i}>{w}</p>)}
+                            {hanIssue && (
+                              <button onClick={() => updateGroup(group.id, { maxHan: 99 })}
+                                className="mt-1.5 rounded border border-current px-2 py-0.5 text-[10px] font-bold">
+                                翻数の上限をなしにする
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
+
                       {/* 生成ボタン + 手動追加ボタン */}
                       <div className="flex gap-2 mb-3">
                         <button onClick={() => handleGenerate(group)}
-                          disabled={generatingGroupId !== ""}
+                          disabled={generatingGroupId !== "" || (!isWait(group) && group.settingMode === "custom" && describeScoreConflict(scoreCustomOptions(group)) !== null)}
                           className={`flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-sm font-bold transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed ${
                             isWait(group)
                               ? "bg-gradient-to-r from-indigo-500 to-blue-500 hover:from-indigo-600 hover:to-blue-600 text-white"

@@ -1,4 +1,20 @@
 import Riichi from 'riichi';
+import {
+  describeScoreConflict, yakuIssue, MENZEN_ONLY,
+  type WaitKind, type NakiKind,
+} from './mahjongScoreRules';
+
+// 麻雀問題（何待ち・点数計算）の自動生成
+//
+// 点数計算問題の流れ:
+//   1. 出題したい役から「使える牌」「面子の形」などの条件（Profile）を作る
+//   2. 役に必要な面子（三色・一通・役牌の刻子など）を先に置き、残りを条件内でランダムに埋める
+//   3. 指定された鳴き・待ちの形を割り当てて14枚のアガリ形にする
+//   4. riichiライブラリで点数を計算し、役・符・翻の条件を満たすものだけ採用する
+// 条件を満たす手牌を「狙って」作るので、役の組み合わせを指定しても生成に失敗しにくい。
+//
+// 出題条件（問題文にも明記）: 東場・南家（子）、ドラ・積み棒・リーチなし。
+// 役満の複合（2倍役満）はルールで扱いが分かれるため出題しない。
 
 // ===== 定数 =====
 const NUM_SUITS = ['m', 'p', 's'] as const;
@@ -7,41 +23,34 @@ const ALL_SUITS = ['m', 'p', 's', 'z'] as const;
 const ALL_TILES: string[] = [];
 ALL_SUITS.forEach((suit) => {
   const max = suit === 'z' ? 7 : 9;
-  for (let i = 1; i <= max; i++) {
-    ALL_TILES.push(`${i}${suit}`);
-  }
+  for (let i = 1; i <= max; i++) ALL_TILES.push(`${i}${suit}`);
 });
 
-// タンヤオ用（2～8の数牌のみ）
-const TANYAO_TILES: string[] = [];
-NUM_SUITS.forEach((suit) => {
-  for (let i = 2; i <= 8; i++) {
-    TANYAO_TILES.push(`${i}${suit}`);
-  }
-});
-
-// 役牌（三元牌: 白發中）
 const DRAGON_TILES = ['5z', '6z', '7z'];
-
-// 么九牌（老頭牌: 1・9の数牌 + 字牌全種）。暗槓の高符数化に使用
-const YAOCHUU_TILES = [
-  '1m', '9m', '1p', '9p', '1s', '9s',
-  '1z', '2z', '3z', '4z', '5z', '6z', '7z',
-];
-
-// 老頭牌（1・9の数牌のみ、字牌を含まない）。清老頭・純全帯么九用
-const TERMINAL_TILES = ['1m', '9m', '1p', '9p', '1s', '9s'];
-
-// 字牌全種。字一色用
-const HONOR_TILES = ['1z', '2z', '3z', '4z', '5z', '6z', '7z'];
-
-// 風牌（東南西北）。小四喜・大四喜用
 const WIND_TILES = ['1z', '2z', '3z', '4z'];
-
-// 緑一色専用牌（索子の2,3,4,6,8 + 發）
+// 么九牌（1・9の数牌 + 字牌）
+const YAOCHUU_TILES = ['1m', '9m', '1p', '9p', '1s', '9s', '1z', '2z', '3z', '4z', '5z', '6z', '7z'];
+// 緑一色に使える牌（索子の2,3,4,6,8 + 發）
 const GREEN_TILES = ['2s', '3s', '4s', '6s', '8s', '6z'];
+// 雀頭にすると符が付く牌（東場の場風=東、南家の自風=南、三元牌）。平和の雀頭には使えない
+const YAKUHAI_TILES = ['1z', '2z', '5z', '6z', '7z'];
 
-// ===== ユーティリティ =====
+const isHonor = (t: string) => t[1] === 'z';
+const isTerminal = (t: string) => !isHonor(t) && (t[0] === '1' || t[0] === '9');
+const isYaochu = (t: string) => isHonor(t) || isTerminal(t);
+
+const pick = <T>(arr: readonly T[]): T => arr[Math.floor(Math.random() * arr.length)];
+const randInt = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
+const shuffle = <T>(arr: readonly T[]): T[] => {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+};
+
+// ===== 表記ユーティリティ =====
 
 export const parseTilesString = (str: string): string[] => {
   const tiles: string[] = [];
@@ -53,21 +62,20 @@ export const parseTilesString = (str: string): string[] => {
   return tiles;
 };
 
+const SUIT_ORDER: Record<string, number> = { m: 1, p: 2, s: 3, z: 4 };
+const sortTiles = (tiles: string[]) =>
+  [...tiles].sort((a, b) => SUIT_ORDER[a[1]] - SUIT_ORDER[b[1]] || parseInt(a[0], 10) - parseInt(b[0], 10));
+
+// ["1m","2m","3p"] -> "12m3p"
 export const formatTilesArray = (tiles: string[]): string => {
-  const suitOrder: Record<string, number> = { m: 1, p: 2, s: 3, z: 4 };
-  tiles.sort((a, b) => {
-    if (suitOrder[a[1]] !== suitOrder[b[1]]) return suitOrder[a[1]] - suitOrder[b[1]];
-    return parseInt(a[0]) - parseInt(b[0]);
-  });
   let result = '', currentSuit = '', currentNumbers = '';
-  tiles.forEach((tile) => {
-    const num = tile[0], suit = tile[1];
-    if (suit !== currentSuit) {
+  sortTiles(tiles).forEach((tile) => {
+    if (tile[1] !== currentSuit) {
       if (currentSuit !== '') result += currentNumbers + currentSuit;
-      currentSuit = suit;
-      currentNumbers = num;
+      currentSuit = tile[1];
+      currentNumbers = tile[0];
     } else {
-      currentNumbers += num;
+      currentNumbers += tile[0];
     }
   });
   if (currentSuit !== '') result += currentNumbers + currentSuit;
@@ -78,28 +86,19 @@ export const formatTilesArray = (tiles: string[]): string => {
 // 萬子: 漢数字 / 筒子: 丸数字 / 索子: 算用数字 / 字牌: 東=T,南=N,發=R,他はそのまま
 const MANZU_KANJI = ['一', '二', '三', '四', '五', '六', '七', '八', '九'];
 const PINZU_CIRCLED = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨'];
-const SOUZU_ARABIC = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
 const HONOR_SYMBOLS: Record<string, string> = {
   '1z': 'T', '2z': 'N', '3z': '西', '4z': '北', '5z': '白', '6z': 'R', '7z': '中',
 };
 
 // 解答欄用に牌記号表記へ変換する（萬子→筒子→索子→字牌の順、同一種内は昇順）
-// 字牌はHONOR_SYMBOLSのキー順（東南西北白發中）＝索引の昇順と一致するため追加のソートは不要
-export const formatAnswerTiles = (tiles: string[]): string => {
-  const suitOrder: Record<string, number> = { m: 1, p: 2, s: 3, z: 4 };
-  const sorted = [...tiles].sort((a, b) => {
-    if (suitOrder[a[1]] !== suitOrder[b[1]]) return suitOrder[a[1]] - suitOrder[b[1]];
-    return parseInt(a[0], 10) - parseInt(b[0], 10);
-  });
-  return sorted.map((tile) => {
+export const formatAnswerTiles = (tiles: string[]): string =>
+  sortTiles(tiles).map((tile) => {
     const num = parseInt(tile[0], 10);
-    const suit = tile[1];
-    if (suit === 'm') return MANZU_KANJI[num - 1];
-    if (suit === 'p') return PINZU_CIRCLED[num - 1];
-    if (suit === 's') return SOUZU_ARABIC[num - 1];
+    if (tile[1] === 'm') return MANZU_KANJI[num - 1];
+    if (tile[1] === 'p') return PINZU_CIRCLED[num - 1];
+    if (tile[1] === 's') return String(num);
     return HONOR_SYMBOLS[tile] ?? tile;
   }).join('');
-};
 
 // ===== オプション型定義 =====
 
@@ -121,9 +120,16 @@ export type ScoreOptions = {
   maxFu: number;
   minHan: number;
   maxHan: number;
-  waitTypes?: ("tanki" | "nobetan" | "ryanmen" | "shanpon")[];
-  scoreNakiTypes?: ("chi" | "pon" | "minkan" | "ankan")[];
+  waitTypes?: WaitKind[];
+  // 鳴き: none=門前のみ / random=おまかせ（チー・ポン・明槓・暗槓をランダムに0〜3個） / required=scoreNakiTypesを必ず含める
+  // 省略時は scoreNakiTypes があれば required、なければ none
+  nakiMode?: "none" | "random" | "required";
+  scoreNakiTypes?: NakiKind[];
+  scoreNakiPatterns?: NakiKind[][]; // required時、試行ごとにこの中から1パターンを選ぶ（プリセット用）
+  preferYaochuKan?: boolean; // 槓子を么九牌にする（高符の問題用）
 };
+
+export type GeneratedProblem = { tiles: string; suffix: string; answer: string };
 
 // プリセットから内部オプションに変換
 export const waitPresetToOptions = (level: 1 | 2 | 3): WaitOptions => {
@@ -138,31 +144,35 @@ export const scorePresetToOptions = (level: 1 | 2 | 3): ScoreOptions => {
   switch (level) {
     // 平和(ロン1翻/ツモ2翻)・七対子(ロン2翻/ツモ3翻)をすべて許容する範囲
     case 1: return { mode: "preset", presetLevel: 1, yakuFilter: ["平和", "七対子"], minFu: 0, maxFu: 999, minHan: 1, maxHan: 3 };
-    case 2: return { mode: "preset", presetLevel: 2, yakuFilter: [], minFu: 0, maxFu: 70, minHan: 1, maxHan: 99 };
-    // 80符以上は么九牌の暗槓なしでは到達困難なため暗槓を必須にするが、
-    // 常に暗槓2つの同じ形になって単調にならないよう、暗槓の数をランダムに変える
-    // (1つ: ロン中心のシンプルな答え / 2つ: ツモロンバランス型 / 3つ: 四暗刻等の役満に化けやすいボーナス型)
-    case 3: {
-      const ankanCount = pick([1, 2, 2, 3] as const); // 2つを基本としつつ1つ・3つも混ぜる
-      return {
-        mode: "preset", presetLevel: 3, yakuFilter: [], minFu: 80, maxFu: 999, minHan: 1, maxHan: 2,
-        scoreNakiTypes: Array.from({ length: ankanCount }, () => 'ankan' as const),
-      };
-    }
+    case 2: return { mode: "preset", presetLevel: 2, yakuFilter: [], minFu: 0, maxFu: 70, minHan: 1, maxHan: 99, nakiMode: "random" };
+    // 80符以上は么九牌の槓子なしでは到達困難なため槓子を必須にする。
+    // 暗槓・明槓・ポン・チーの組み合わせを毎回変えて、同じ形ばかりにならないようにする
+    case 3: return {
+      mode: "preset", presetLevel: 3, yakuFilter: [], minFu: 80, maxFu: 999, minHan: 1, maxHan: 2,
+      nakiMode: "required", scoreNakiPatterns: LV3_NAKI_PATTERNS.map((p) => [...p]), preferYaochuKan: true,
+    };
   }
 };
 
-// ===== 自前の待ち計算エンジン =====
+// 点数計算Lv.3（80符以上・2翻以下）の鳴きパターン
+const LV3_NAKI_PATTERNS: readonly NakiKind[][] = [
+  // （暗槓1つ＋ポン、明槓1つだけ、では2翻以下で80符に届かないため含めない）
+  ['ankan'], ['ankan'], ['ankan', 'ankan'], ['ankan', 'minkan'], ['ankan', 'chi'], ['minkan', 'minkan'],
+];
+
+// 試行回数と時間の上限（ボタン1回あたり）
+const MAX_ATTEMPTS = 20000;
+const TIME_BUDGET_MS = 1500;
+const withinBudget = (startedAt: number, attempts: number) =>
+  attempts < MAX_ATTEMPTS && Date.now() - startedAt < TIME_BUDGET_MS;
+
+// =====================================================================
+// 何待ち問題
+// =====================================================================
 
 const tileToIndex = (tile: string): number => {
-  const num = parseInt(tile[0]);
-  switch (tile[1]) {
-    case 'm': return num - 1;
-    case 'p': return num - 1 + 9;
-    case 's': return num - 1 + 18;
-    case 'z': return num - 1 + 27;
-    default: return -1;
-  }
+  const num = parseInt(tile[0], 10);
+  return num - 1 + SUIT_ORDER[tile[1]] * 9 - 9;
 };
 
 const indexToTile = (index: number): string => {
@@ -179,926 +189,591 @@ const tilesToCounts = (tiles: string[]): number[] => {
 };
 
 const canDecomposeMentsu = (counts: number[], startIndex: number, mentsuLeft: number): boolean => {
-  if (mentsuLeft === 0) {
-    for (let i = startIndex; i < 34; i++) { if (counts[i] !== 0) return false; }
-    return true;
-  }
   let i = startIndex;
   while (i < 34 && counts[i] === 0) i++;
+  if (mentsuLeft === 0) return i >= 34;
   if (i >= 34) return false;
-  // 刻子
   if (counts[i] >= 3) {
     counts[i] -= 3;
-    if (canDecomposeMentsu(counts, i, mentsuLeft - 1)) { counts[i] += 3; return true; }
+    const ok = canDecomposeMentsu(counts, i, mentsuLeft - 1);
     counts[i] += 3;
+    if (ok) return true;
   }
-  // 順子
-  if (i < 27) {
-    const posInSuit = i % 9;
-    if (posInSuit <= 6 && counts[i] >= 1 && counts[i + 1] >= 1 && counts[i + 2] >= 1) {
-      counts[i]--; counts[i + 1]--; counts[i + 2]--;
-      if (canDecomposeMentsu(counts, i, mentsuLeft - 1)) { counts[i]++; counts[i + 1]++; counts[i + 2]++; return true; }
-      counts[i]++; counts[i + 1]++; counts[i + 2]++;
-    }
+  if (i < 27 && i % 9 <= 6 && counts[i + 1] >= 1 && counts[i + 2] >= 1) {
+    counts[i]--; counts[i + 1]--; counts[i + 2]--;
+    const ok = canDecomposeMentsu(counts, i, mentsuLeft - 1);
+    counts[i]++; counts[i + 1]++; counts[i + 2]++;
+    if (ok) return true;
   }
   return false;
 };
 
+// 雀頭1 + 面子N（副露があるときは手牌側の面子が減る）
 const isWinningHand = (counts: number[]): boolean => {
+  const total = counts.reduce((a, b) => a + b, 0);
+  if (total % 3 !== 2) return false;
   for (let i = 0; i < 34; i++) {
     if (counts[i] >= 2) {
       counts[i] -= 2;
-      if (canDecomposeMentsu(counts, 0, 4)) { counts[i] += 2; return true; }
+      const ok = canDecomposeMentsu(counts, 0, (total - 2) / 3);
       counts[i] += 2;
+      if (ok) return true;
     }
   }
-  // 七対子
-  let pairs = 0, allPairs = true;
-  for (let i = 0; i < 34; i++) {
-    if (counts[i] === 2) pairs++;
-    else if (counts[i] !== 0) { allPairs = false; break; }
-  }
-  return allPairs && pairs === 7;
+  // 七対子（同じ牌4枚は2対子と数えない）
+  return total === 14 && counts.every((c) => c === 0 || c === 2) && counts.filter((c) => c === 2).length === 7;
 };
 
-const calculateWaits = (tenpaiTiles: string[]): string[] => {
-  const baseCounts = tilesToCounts(tenpaiTiles);
+// 待ち牌（手牌で4枚使い切っている牌は除く）
+export const calculateWaits = (tenpaiTiles: string[]): string[] => {
+  const counts = tilesToCounts(tenpaiTiles);
   const waits: string[] = [];
   for (let i = 0; i < 34; i++) {
-    if (baseCounts[i] >= 4) continue;
-    baseCounts[i]++;
-    if (isWinningHand(baseCounts)) waits.push(indexToTile(i));
-    baseCounts[i]--;
+    if (counts[i] >= 4) continue;
+    counts[i]++;
+    if (isWinningHand(counts)) waits.push(indexToTile(i));
+    counts[i]--;
   }
   return waits;
 };
 
-// ===== 手牌バリデーション =====
+const maxSameTile = (tiles: string[]) => Math.max(...tilesToCounts(tiles));
 
-const isValidHandTiles = (tiles: string[], allow4tiles: boolean): boolean => {
-  const counts: Record<string, number> = {};
-  const maxSame = allow4tiles ? 4 : 3;
-  for (const t of tiles) {
-    counts[t] = (counts[t] || 0) + 1;
-    if (counts[t] > maxSame) return false;
-  }
-  return true;
-};
-
-// ===== 手牌生成ビルダー =====
-
-const pick = <T>(arr: readonly T[]): T => arr[Math.floor(Math.random() * arr.length)];
-const randInt = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
-
-// ランダムな順子を1つ生成
 const randomShuntsu = (suit?: string): string[] => {
   const s = suit || pick(NUM_SUITS);
   const start = randInt(1, 7);
   return [`${start}${s}`, `${start + 1}${s}`, `${start + 2}${s}`];
 };
 
-// ランダムな刻子を1つ生成
-const randomKoutsu = (pool?: readonly string[]): string[] => {
-  const tile = pick(pool || ALL_TILES);
-  return [tile, tile, tile];
+const randomMentsu = (pool: readonly string[], suit?: string): string[] => {
+  if (Math.random() < 0.6) return randomShuntsu(suit);
+  const t = pick(pool);
+  return [t, t, t];
 };
 
-// ランダムな面子（順子or刻子）を1つ生成
-const randomMentsu = (shuntsuRatio = 0.6, suit?: string): string[] => {
-  if (Math.random() < shuntsuRatio) return randomShuntsu(suit);
-  return suit ? randomKoutsu(ALL_TILES.filter(t => t[1] === suit)) : randomKoutsu();
+// 雀頭1 + 面子4 のアガリ形
+const buildGenericHand = (suitLimit?: string): string[] => {
+  const pool = suitLimit ? ALL_TILES.filter((t) => t[1] === suitLimit) : ALL_TILES;
+  const head = pick(pool);
+  const tiles = [head, head];
+  for (let i = 0; i < 4; i++) tiles.push(...randomMentsu(pool, suitLimit));
+  return tiles;
 };
 
-// ランダムな雀頭を1つ生成
-const randomHead = (pool?: readonly string[]): string[] => {
-  const tile = pick(pool || ALL_TILES);
-  return [tile, tile];
-};
-
-// ===== 役別の手牌生成関数（14枚のアガリ形を返す） =====
-
-// 汎用: 雀頭1 + 面子4
-const buildGenericHand = (suitLimit?: string, allow4tiles = true): string[] => {
-  for (let retry = 0; retry < 500; retry++) {
-    const pool = suitLimit ? ALL_TILES.filter(t => t[1] === suitLimit) : ALL_TILES;
-    const head = randomHead(pool);
-    const mentsu = [];
-    for (let i = 0; i < 4; i++) mentsu.push(...randomMentsu(0.6, suitLimit));
-    const tiles = [...head, ...mentsu];
-    if (isValidHandTiles(tiles, allow4tiles)) return tiles;
-  }
-  throw new Error("手牌生成失敗");
-};
-
-// 4枚使い必須: 同じ牌が必ず4枚（刻子3枚+順子内1枚）含まれる手牌を生成
+// 同じ牌を4枚（刻子3枚 + 順子内1枚）使うアガリ形
 const buildForced4Hand = (suitLimit?: string): string[] => {
-  for (let retry = 0; retry < 500; retry++) {
-    const suit = suitLimit || pick(NUM_SUITS);
-    const n = randInt(2, 8); // 両側に順子を作れる範囲
-    const forcedTile = `${n}${suit}`;
-    const koutsu = [forcedTile, forcedTile, forcedTile];
-    const shuntsu = [`${n - 1}${suit}`, forcedTile, `${n + 1}${suit}`];
+  const suit = suitLimit || pick(NUM_SUITS);
+  const n = randInt(2, 8);
+  const forced = `${n}${suit}`;
+  const pool = suitLimit ? ALL_TILES.filter((t) => t[1] === suitLimit) : ALL_TILES;
+  const head = pick(pool);
+  const tiles = [head, head, forced, forced, forced, `${n - 1}${suit}`, forced, `${n + 1}${suit}`];
+  for (let i = 0; i < 2; i++) tiles.push(...randomMentsu(pool, suitLimit));
+  return tiles.filter((t) => t === forced).length === 4 ? tiles : [];
+};
 
-    const restPool = (suitLimit ? ALL_TILES.filter(t => t[1] === suitLimit) : ALL_TILES);
-    const head = randomHead(restPool);
-    const mentsu: string[] = [];
-    for (let i = 0; i < 2; i++) mentsu.push(...randomMentsu(0.6, suitLimit));
-
-    const tiles = [...head, ...koutsu, ...shuntsu, ...mentsu];
-    // forcedTileがちょうど4枚（他の牌も4枚以内）であることを検証
-    if (tiles.filter(t => t === forcedTile).length !== 4) continue;
-    if (isValidHandTiles(tiles, true)) return tiles;
+// テンパイ形の1枚を別の牌に入れ替える山登り。待ち数が目標範囲に入ったら返す
+const climbToWaitCount = (
+  start: string[], suitLimit: string | undefined,
+  handOk: (tiles: string[]) => boolean, distance: (waitCount: number) => number,
+): string[] | null => {
+  const pool = suitLimit ? ALL_TILES.filter((t) => t[1] === suitLimit) : ALL_TILES;
+  let hand = start;
+  let d = distance(calculateWaits(hand).length);
+  for (let step = 0; step < 300; step++) {
+    if (d === 0) return hand;
+    const next = [...hand];
+    next[randInt(0, next.length - 1)] = pick(pool);
+    if (!handOk(next)) continue;
+    const nd = distance(calculateWaits(next).length);
+    if (nd <= d) { hand = next; d = nd; }
   }
-  throw new Error("4枚使い手牌生成失敗");
+  return d === 0 ? hand : null;
 };
 
-// 平和: 順子4つ + 非役牌の雀頭
-const buildPinfuHand = (allow4tiles = true): string[] => {
-  for (let retry = 0; retry < 500; retry++) {
-    // 雀頭は数牌のみ（役牌を避ける）
-    const headSuit = pick(NUM_SUITS);
-    const headNum = randInt(1, 9);
-    const head = [`${headNum}${headSuit}`, `${headNum}${headSuit}`];
-    const mentsu = [];
-    for (let i = 0; i < 4; i++) mentsu.push(...randomShuntsu());
-    const tiles = [...head, ...mentsu];
-    if (isValidHandTiles(tiles, allow4tiles)) return tiles;
-  }
-  throw new Error("平和手牌生成失敗");
-};
-
-// 七対子: 7つの異なる対子
-const buildChiitoiHand = (allow4tiles = true): string[] => {
-  for (let retry = 0; retry < 500; retry++) {
-    const usedTiles = new Set<string>();
-    const tiles: string[] = [];
-    let valid = true;
-    for (let i = 0; i < 7; i++) {
-      let tile: string;
-      let attempts = 0;
-      do {
-        tile = pick(ALL_TILES);
-        attempts++;
-        if (attempts > 100) { valid = false; break; }
-      } while (usedTiles.has(tile));
-      if (!valid) break;
-      usedTiles.add(tile);
-      tiles.push(tile, tile);
-    }
-    if (valid && isValidHandTiles(tiles, allow4tiles)) return tiles;
-  }
-  throw new Error("七対子手牌生成失敗");
-};
-
-// 国士無双: 么九牌13種+そのうち1種の対子(=13面待ちの形で生成)
-const buildKokushiHand = (): string[] => {
-  if (Math.random() < 0.5) {
-    // 十三面待ち(ダブル役満): 么九牌13種を1枚ずつ+そのうち1種をもう1枚(対子)
-    const pairTile = pick(YAOCHUU_TILES);
-    return [...YAOCHUU_TILES, pairTile];
-  }
-  // 通常形(役満): 13種のうち1種(アガリ牌)を除いた12種+そのうち1種の対子
-  const missing = pick(YAOCHUU_TILES);
-  const rest = YAOCHUU_TILES.filter(t => t !== missing);
-  const pairTile = pick(rest);
-  return [...rest, pairTile, missing];
-};
-
-// 九蓮宝燈: 1112345678999(9面待ち)の形は、どの牌で上がっても数学的に必ず
-// 純正九蓮宝燈(その牌がテンパイ形の時点で2枚or4枚になるため)になってしまうので、
-// 通常形(2~8のどれか1つを欠番にして単騎待ちさせ、非重複牌で上がる)も半々で生成する
-const buildChuurenHand = (): string[] => {
-  const suit = pick(NUM_SUITS);
-  if (Math.random() < 0.5) {
-    // 純正九蓮宝燈(ダブル役満): 1112345678999(9面待ち)+同色1枚
-    const base = [1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9].map(n => `${n}${suit}`);
-    const extra = `${randInt(1, 9)}${suit}`;
-    return [...base, extra];
-  }
-  // 通常九蓮宝燈(役満): 2~8のうち1つを欠番にして単騎待ちにする
-  const middleNumbers = [2, 3, 4, 5, 6, 7, 8];
-  const missing = pick(middleNumbers);
-  const present = middleNumbers.filter(n => n !== missing);
-  const dupTarget = pick(present);
-  const tenpaiNumbers = [1, 1, 1, 9, 9, 9, ...present, dupTarget];
-  return [...tenpaiNumbers.map(n => `${n}${suit}`), `${missing}${suit}`];
-};
-
-// タンヤオ: 2～8の数牌のみ
-const buildTanyaoHand = (allow4tiles = true): string[] => {
-  for (let retry = 0; retry < 500; retry++) {
-    const head = randomHead(TANYAO_TILES);
-    const mentsu = [];
-    for (let i = 0; i < 4; i++) {
-      if (Math.random() < 0.6) {
-        const suit = pick(NUM_SUITS);
-        const start = randInt(2, 6); // 2～6で始まる順子なら全て2～8内
-        mentsu.push(`${start}${suit}`, `${start + 1}${suit}`, `${start + 2}${suit}`);
-      } else {
-        mentsu.push(...randomKoutsu(TANYAO_TILES));
-      }
-    }
-    const tiles = [...head, ...mentsu];
-    if (isValidHandTiles(tiles, allow4tiles)) return tiles;
-  }
-  throw new Error("タンヤオ手牌生成失敗");
-};
-
-// 役牌: 三元牌の刻子を含む
-const buildYakuhaiHand = (allow4tiles = true): string[] => {
-  for (let retry = 0; retry < 500; retry++) {
-    const dragonTile = pick(DRAGON_TILES);
-    const yakuhaiMentsu = [dragonTile, dragonTile, dragonTile];
-    const head = randomHead();
-    const mentsu = [...yakuhaiMentsu];
-    for (let i = 0; i < 3; i++) mentsu.push(...randomMentsu());
-    const tiles = [...head, ...mentsu];
-    if (isValidHandTiles(tiles, allow4tiles)) return tiles;
-  }
-  throw new Error("役牌手牌生成失敗");
-};
-
-// イーペーコー: 同じ順子が2つ
-const buildIipeikouHand = (allow4tiles = true): string[] => {
-  for (let retry = 0; retry < 500; retry++) {
-    const suit = pick(NUM_SUITS);
-    const start = randInt(1, 7);
-    const sameShuntsu = [`${start}${suit}`, `${start + 1}${suit}`, `${start + 2}${suit}`];
-    const head = randomHead();
-    const mentsu = [...sameShuntsu, ...sameShuntsu]; // 同じ順子×2
-    for (let i = 0; i < 2; i++) mentsu.push(...randomMentsu());
-    const tiles = [...head, ...mentsu];
-    if (isValidHandTiles(tiles, allow4tiles)) return tiles;
-  }
-  throw new Error("イーペーコー手牌生成失敗");
-};
-
-// 三色同順: 3色で同じ数の順子
-const buildSanshokuHand = (allow4tiles = true): string[] => {
-  for (let retry = 0; retry < 500; retry++) {
-    const start = randInt(1, 7);
-    const mentsu = [];
-    for (const suit of NUM_SUITS) {
-      mentsu.push(`${start}${suit}`, `${start + 1}${suit}`, `${start + 2}${suit}`);
-    }
-    mentsu.push(...randomMentsu());
-    const head = randomHead();
-    const tiles = [...head, ...mentsu];
-    if (isValidHandTiles(tiles, allow4tiles)) return tiles;
-  }
-  throw new Error("三色同順手牌生成失敗");
-};
-
-// 一気通貫: 同色で123, 456, 789
-const buildIttsuHand = (allow4tiles = true): string[] => {
-  for (let retry = 0; retry < 500; retry++) {
-    const suit = pick(NUM_SUITS);
-    const mentsu = [
-      `1${suit}`, `2${suit}`, `3${suit}`,
-      `4${suit}`, `5${suit}`, `6${suit}`,
-      `7${suit}`, `8${suit}`, `9${suit}`,
-    ];
-    mentsu.push(...randomMentsu());
-    const head = randomHead();
-    const tiles = [...head, ...mentsu];
-    if (isValidHandTiles(tiles, allow4tiles)) return tiles;
-  }
-  throw new Error("一気通貫手牌生成失敗");
-};
-
-// ホンイツ: 1色の数牌 + 字牌
-const buildHonitsuHand = (allow4tiles = true): string[] => {
-  const suit = pick(NUM_SUITS);
-  const honPool = ALL_TILES.filter(t => t[1] === suit || t[1] === 'z');
-  for (let retry = 0; retry < 500; retry++) {
-    const head = randomHead(honPool);
-    const mentsu = [];
-    for (let i = 0; i < 4; i++) {
-      if (Math.random() < 0.5) {
-        mentsu.push(...randomShuntsu(suit));
-      } else {
-        mentsu.push(...randomKoutsu(honPool));
-      }
-    }
-    const tiles = [...head, ...mentsu];
-    // 字牌が含まれていることを確認（含まれないと清一色になる）
-    const hasHonor = tiles.some(t => t[1] === 'z');
-    if (hasHonor && isValidHandTiles(tiles, allow4tiles)) return tiles;
-  }
-  throw new Error("ホンイツ手牌生成失敗");
-};
-
-// 清一色: 1色の数牌のみ
-const buildChinitsuHand = (allow4tiles = true): string[] => {
-  return buildGenericHand(pick(NUM_SUITS), allow4tiles);
-};
-
-// 役名から生成関数へのマッピング
-const YAKU_BUILDERS: Record<string, (allow4tiles: boolean) => string[]> = {
-  "平和": buildPinfuHand,
-  "七対子": buildChiitoiHand,
-  "タンヤオ": buildTanyaoHand,
-  "役牌": buildYakuhaiHand,
-  "一盃口": buildIipeikouHand,
-  "三色同順": buildSanshokuHand,
-  "一気通貫": buildIttsuHand,
-  "混一色": buildHonitsuHand,
-  "清一色": buildChinitsuHand,
-};
-
-export const AVAILABLE_YAKU = Object.keys(YAKU_BUILDERS);
-
-// ===== 問題生成 =====
-
-const MAX_RETRIES = 300;
-
-// --- 何待ち問題 ---
-export const generateWaitProblem = (options: WaitOptions) => {
-  // Lv.2 は2パターンからランダム選択
-  let effectiveOptions = { ...options };
+export const generateWaitProblem = (options: WaitOptions): GeneratedProblem => {
+  // Lv.2 は「4面待ち以上（4枚使いあり）」か「清一色の多面待ち」のどちらか
+  let opt = { ...options };
   if (options.mode === "preset" && options.presetLevel === 2) {
-    if (Math.random() < 0.5) {
-      effectiveOptions = { ...options, minWaits: 4, maxWaits: 99, chinitsu: false, allow4tiles: true };
+    opt = Math.random() < 0.5
+      ? { ...options, minWaits: 4, maxWaits: 99, chinitsu: false, allow4tiles: true }
+      : { ...options, minWaits: 2, maxWaits: 99, chinitsu: true, allow4tiles: false };
+  }
+  if (opt.minWaits > opt.maxWaits) throw new Error("最小待ち数が最大待ち数を超えています。");
+
+  const maxSame = opt.allow4tiles ? 4 : 3;
+  // 4枚使いONなら、問題の13枚の中に同じ牌4枚が含まれていること
+  const handOk = (tiles: string[]) => {
+    const m = maxSameTile(tiles);
+    return m <= maxSame && (!opt.allow4tiles || m === 4);
+  };
+  const inRange = (n: number) => n >= opt.minWaits && n <= opt.maxWaits;
+  const distance = (n: number) => (n === 0 ? Infinity : n < opt.minWaits ? opt.minWaits - n : n > opt.maxWaits ? n - opt.maxWaits : 0);
+  const toProblem = (tiles: string[], waits: string[]): GeneratedProblem =>
+    ({ tiles: formatTilesArray(tiles), suffix: "", answer: formatAnswerTiles(waits) });
+
+  const startedAt = Date.now();
+  for (let attempts = 0; withinBudget(startedAt, attempts); attempts++) {
+    const suitLimit = opt.chinitsu ? pick(NUM_SUITS) : undefined;
+    // 「4枚使い」ONなら同じ牌を4枚使う形を必ず含める。OFFなら同じ牌は3枚まで
+    const winningHand = opt.allow4tiles ? buildForced4Hand(suitLimit) : buildGenericHand(suitLimit);
+    if (winningHand.length !== 14 || maxSameTile(winningHand) > maxSame) continue;
+
+    // どの1枚を抜くかはランダムな順で試す（先頭から抜くと単騎待ちばかりに偏るため）
+    let start: string[] | null = null;
+    for (const i of shuffle(winningHand.map((_, idx) => idx))) {
+      const tenpaiHand = winningHand.filter((_, idx) => idx !== i);
+      if (!handOk(tenpaiHand)) continue;
+      const waits = calculateWaits(tenpaiHand);
+      if (inRange(waits.length)) return toProblem(tenpaiHand, waits);
+      start ??= tenpaiHand;
+    }
+    // 多面待ちなど偶然では出にくい条件は、テンパイを保ったまま1枚ずつ入れ替えて待ち数を目標に近づける
+    if (start) {
+      const found = climbToWaitCount(start, suitLimit, handOk, distance);
+      if (found) return toProblem(found, calculateWaits(found));
+    }
+  }
+  throw new Error("条件を満たす問題が見つかりませんでした。待ち数の範囲を広げてお試しください。");
+};
+
+// =====================================================================
+// 点数計算問題
+// =====================================================================
+
+type Meld = {
+  kind: 'shuntsu' | 'koutsu';
+  tile: string; // 順子は先頭の牌
+  naki?: NakiKind;
+  concealed?: boolean; // 暗刻であることが必要（三暗刻・四暗刻用）
+};
+
+type Hand = { head: string; headFixed: boolean; melds: Meld[] };
+
+// 役から決まる手牌の条件
+type Profile = {
+  tileOk: (t: string) => boolean;
+  needYaochuInEveryBlock: boolean; // チャンタ・ジュンチャン
+  allKoutsu: boolean;
+  allShuntsu: boolean;
+  menzenOnly: boolean;
+  headOk: (t: string) => boolean;
+  needHonor: boolean; // 混一色（字牌がないと清一色になる）
+};
+
+const meldTiles = (m: Meld): string[] => {
+  if (m.kind === 'shuntsu') {
+    const n = parseInt(m.tile[0], 10), s = m.tile[1];
+    return [`${n}${s}`, `${n + 1}${s}`, `${n + 2}${s}`];
+  }
+  return m.naki === 'minkan' || m.naki === 'ankan' ? [m.tile, m.tile, m.tile, m.tile] : [m.tile, m.tile, m.tile];
+};
+
+const buildProfile = (targets: string[]): Profile => {
+  const preds: ((t: string) => boolean)[] = [];
+  const headPreds: ((t: string) => boolean)[] = [];
+  const suit = pick(NUM_SUITS);
+  const p = { needYaochuInEveryBlock: false, allKoutsu: false, allShuntsu: false, menzenOnly: false, needHonor: false };
+
+  for (const y of targets) {
+    if (MENZEN_ONLY.includes(y)) p.menzenOnly = true;
+    switch (y) {
+      case "断么九": preds.push((t) => !isYaochu(t)); break;
+      case "清一色": preds.push((t) => t[1] === suit); break;
+      case "混一色": preds.push((t) => t[1] === suit || isHonor(t)); p.needHonor = true; break;
+      case "字一色": preds.push(isHonor); p.allKoutsu = true; break;
+      case "緑一色": preds.push((t) => GREEN_TILES.includes(t)); break;
+      case "清老頭": preds.push(isTerminal); p.allKoutsu = true; break;
+      case "混老頭": preds.push(isYaochu); p.allKoutsu = true; break;
+      case "純全帯么九": preds.push((t) => !isHonor(t)); p.needYaochuInEveryBlock = true; break;
+      case "混全帯么九": p.needYaochuInEveryBlock = true; break;
+      case "平和": p.allShuntsu = true; headPreds.push((t) => !YAKUHAI_TILES.includes(t)); break;
+      case "対々和": case "四暗刻": case "四槓子": p.allKoutsu = true; break;
+    }
+  }
+  const tileOk = (t: string) => preds.every((f) => f(t));
+  return {
+    ...p,
+    tileOk,
+    headOk: (t) => tileOk(t) && headPreds.every((f) => f(t)) && (!p.needYaochuInEveryBlock || isYaochu(t)),
+  };
+};
+
+const meldOk = (m: Meld, prof: Profile) => {
+  if (m.kind === 'shuntsu' && prof.allKoutsu) return false;
+  if (m.kind === 'koutsu' && prof.allShuntsu) return false;
+  const tiles = meldTiles(m);
+  if (!tiles.every(prof.tileOk)) return false;
+  return !prof.needYaochuInEveryBlock || tiles.some(isYaochu);
+};
+
+const shuntsuCandidates = (prof: Profile): Meld[] =>
+  NUM_SUITS.flatMap((s) => [1, 2, 3, 4, 5, 6, 7].map((n): Meld => ({ kind: 'shuntsu', tile: `${n}${s}` })))
+    .filter((m) => meldOk(m, prof));
+const koutsuCandidates = (prof: Profile): Meld[] =>
+  ALL_TILES.map((t): Meld => ({ kind: 'koutsu', tile: t })).filter((m) => meldOk(m, prof));
+
+class BuildFailed extends Error {}
+const fail = (): never => { throw new BuildFailed(); };
+const pickOrFail = <T>(arr: readonly T[]): T => (arr.length > 0 ? pick(arr) : fail());
+
+// 役・鳴きの指定から14枚のアガリ形（雀頭＋4面子）を組み立てる
+const buildHand = (targets: string[], prof: Profile, naki: NakiKind[], preferYaochuKan = false): Hand => {
+  const melds: Meld[] = [];
+  let head: string | null = null;
+  const add = (m: Meld) => {
+    if (melds.length >= 4 || !meldOk(m, prof)) fail();
+    melds.push(m);
+  };
+  const has = (y: string) => targets.includes(y);
+  const shuntsuC = shuntsuCandidates(prof);
+  const koutsuC = koutsuCandidates(prof);
+
+  // --- 役が要求する面子を先に置く ---
+  if (has("二盃口")) {
+    const a = pickOrFail(shuntsuC);
+    const b = pickOrFail(shuntsuC.filter((m) => m.tile !== a.tile));
+    [a, a, b, b].forEach((m) => add({ ...m }));
+  }
+  if (has("三色同順")) {
+    const n = pickOrFail([1, 2, 3, 4, 5, 6, 7].filter((k) => NUM_SUITS.every((s) => meldOk({ kind: 'shuntsu', tile: `${k}${s}` }, prof))));
+    NUM_SUITS.forEach((s) => add({ kind: 'shuntsu', tile: `${n}${s}` }));
+  }
+  if (has("一気通貫")) {
+    const s = pickOrFail(NUM_SUITS.filter((x) => [1, 4, 7].every((k) => meldOk({ kind: 'shuntsu', tile: `${k}${x}` }, prof))));
+    [1, 4, 7].forEach((k) => add({ kind: 'shuntsu', tile: `${k}${s}` }));
+  }
+  if (has("一盃口")) {
+    // 三色・一通と組み合わせる場合は既存の順子を1つ複製すると面子が足りる
+    const existing = melds.filter((m) => m.kind === 'shuntsu');
+    if (existing.length > 0 && (melds.length >= 3 || Math.random() < 0.6)) {
+      add({ ...pick(existing) });
     } else {
-      effectiveOptions = { ...options, minWaits: 2, maxWaits: 99, chinitsu: true, allow4tiles: false };
+      const m = pickOrFail(shuntsuC);
+      add({ ...m }); add({ ...m });
+    }
+  }
+  if (has("三色同刻")) {
+    const n = pickOrFail([1, 2, 3, 4, 5, 6, 7, 8, 9].filter((k) => NUM_SUITS.every((s) => meldOk({ kind: 'koutsu', tile: `${k}${s}` }, prof))));
+    NUM_SUITS.forEach((s) => add({ kind: 'koutsu', tile: `${n}${s}` }));
+  }
+  if (has("大三元")) DRAGON_TILES.forEach((t) => add({ kind: 'koutsu', tile: t }));
+  if (has("小三元")) {
+    const dragons = shuffle(DRAGON_TILES);
+    add({ kind: 'koutsu', tile: dragons[0] });
+    add({ kind: 'koutsu', tile: dragons[1] });
+    head = dragons[2];
+  }
+  if (has("大四喜")) WIND_TILES.forEach((t) => add({ kind: 'koutsu', tile: t }));
+  if (has("小四喜")) {
+    const winds = shuffle(WIND_TILES);
+    winds.slice(0, 3).forEach((t) => add({ kind: 'koutsu', tile: t }));
+    head = winds[3];
+  }
+  if (has("役牌") && !melds.some((m) => DRAGON_TILES.includes(m.tile))) {
+    add({ kind: 'koutsu', tile: pickOrFail(DRAGON_TILES.filter((t) => meldOk({ kind: 'koutsu', tile: t }, prof))) });
+  }
+
+  // --- 暗刻・槓子の個数 ---
+  const ensureKoutsu = (count: number, mark: (m: Meld) => void, usable: (m: Meld) => boolean, preferYaochu = false) => {
+    for (const m of shuffle(melds.filter((x) => x.kind === 'koutsu' && usable(x))).slice(0, count)) {
+      mark(m);
+      count--;
+    }
+    for (; count > 0; count--) {
+      const free = koutsuC.filter((c) => !melds.some((m) => m.kind === 'koutsu' && m.tile === c.tile));
+      const yaochu = free.filter((c) => isYaochu(c.tile));
+      const m = { ...pickOrFail(preferYaochu && yaochu.length > 0 ? yaochu : free) };
+      add(m);
+      mark(m);
+    }
+  };
+  const ankouNeed = has("四暗刻") ? 4 : has("三暗刻") ? 3 : 0;
+  ensureKoutsu(ankouNeed, (m) => { m.concealed = true; }, () => true);
+  const kanNeed = has("四槓子") ? 4 : has("三槓子") ? 3 : 0;
+  ensureKoutsu(kanNeed, (m) => {
+    m.naki = m.concealed || prof.menzenOnly || Math.random() < 0.5 ? 'ankan' : 'minkan';
+  }, (m) => !m.naki, preferYaochuKan);
+
+  // --- 指定された鳴き ---
+  for (const n of naki) {
+    if (n === 'chi') {
+      if (prof.menzenOnly) fail();
+      const c = melds.filter((m) => m.kind === 'shuntsu' && !m.naki);
+      if (c.length > 0) pick(c).naki = 'chi';
+      else { const m = { ...pickOrFail(shuntsuC), naki: 'chi' as const }; add(m); }
+    } else {
+      if (n !== 'ankan' && prof.menzenOnly) fail();
+      const isKan = n === 'ankan' || n === 'minkan';
+      ensureKoutsu(1, (m) => { m.naki = n; }, (m) => !m.naki && (n === 'ankan' || !m.concealed), isKan && preferYaochuKan);
     }
   }
 
-  const suitLimit = effectiveOptions.chinitsu ? pick(NUM_SUITS) : undefined;
-  let retries = 0;
+  // --- 残りの面子をランダムに埋める ---
+  while (melds.length < 4) {
+    const wantShuntsu = prof.allShuntsu || (!prof.allKoutsu && Math.random() < 0.6);
+    const primary = wantShuntsu ? shuntsuC : koutsuC;
+    const secondary = wantShuntsu ? koutsuC : shuntsuC;
+    add({ ...pickOrFail(primary.length > 0 ? primary : secondary) });
+  }
 
-  while (retries < MAX_RETRIES) {
-    let winningHand: string[];
-    try {
-      // 「4枚使い」ONの場合は同じ牌が必ず4枚使われる形を強制生成する
-      winningHand = effectiveOptions.allow4tiles
-        ? buildForced4Hand(suitLimit)
-        : buildGenericHand(suitLimit, effectiveOptions.allow4tiles);
-    } catch {
-      retries++;
+  // --- 雀頭 ---
+  if (head === null) {
+    const heads = ALL_TILES.filter(prof.headOk);
+    const hasHonor = melds.some((m) => isHonor(m.tile));
+    const honorHeads = heads.filter(isHonor);
+    head = prof.needHonor && !hasHonor ? pickOrFail(honorHeads) : pickOrFail(heads);
+  }
+  const headFixed = has("小三元") || has("小四喜");
+  if (!headFixed && !prof.headOk(head)) fail();
+  return { head, headFixed, melds };
+};
+
+// 和了牌の位置（＝待ちの形）を決める
+type WinChoice = { type: WaitKind; winTile: string; meldIndex: number | null; forceTsumo: boolean };
+
+const chooseWait = (hand: Hand, prof: Profile, waitTypes: WaitKind[]): WinChoice | null => {
+  const closed = hand.melds.map((m, i) => ({ m, i })).filter(({ m }) => !m.naki);
+  for (const type of shuffle(waitTypes)) {
+    if (type === 'tanki') return { type, winTile: hand.head, meldIndex: null, forceTsumo: false };
+    if (type === 'shanpon') {
+      const c = closed.filter(({ m }) => m.kind === 'koutsu');
+      if (c.length === 0) continue;
+      const free = c.filter(({ m }) => !m.concealed);
+      // 暗刻が必要な刻子でロンすると明刻になるため、その場合はツモにする
+      const { m, i } = pick(free.length > 0 ? free : c);
+      return { type, winTile: m.tile, meldIndex: i, forceTsumo: !!m.concealed };
+    }
+    if (type === 'ryanmen') {
+      // 順子の端の牌でアガる（中央だとカンチャン、12/89残りだとペンチャンになるため避ける）
+      const options: WinChoice[] = [];
+      for (const { m, i } of closed.filter(({ m }) => m.kind === 'shuntsu')) {
+        const n = parseInt(m.tile[0], 10), s = m.tile[1];
+        if (n <= 6) options.push({ type, winTile: `${n}${s}`, meldIndex: i, forceTsumo: false });
+        if (n >= 2) options.push({ type, winTile: `${n + 2}${s}`, meldIndex: i, forceTsumo: false });
+      }
+      if (options.length > 0) return pick(options);
       continue;
     }
-
-    for (let i = 0; i < winningHand.length; i++) {
-      const tenpaiHand = [...winningHand];
-      tenpaiHand.splice(i, 1);
-
-      const waits = calculateWaits(tenpaiHand);
-      const machiCount = waits.length;
-
-      if (machiCount >= effectiveOptions.minWaits && machiCount <= effectiveOptions.maxWaits) {
-        const formattedStr = formatTilesArray(tenpaiHand);
-        return {
-          tiles: formattedStr,
-          suffix: "",
-          answer: formatAnswerTiles(waits)
-        };
+    if (type === 'nobetan') {
+      // 4連続形（例: 2345で2-5待ち）。順子の隣の牌を雀頭にして、その牌でアガる
+      const options: { winTile: string; meldIndex: number }[] = [];
+      for (const { m, i } of closed.filter(({ m }) => m.kind === 'shuntsu')) {
+        const n = parseInt(m.tile[0], 10), s = m.tile[1];
+        for (const k of [n - 1, n + 3]) {
+          const t = `${k}${s}`;
+          if (k >= 1 && k <= 9 && (hand.headFixed ? t === hand.head : prof.headOk(t))) options.push({ winTile: t, meldIndex: i });
+        }
       }
+      if (options.length === 0) continue;
+      const o = pick(options);
+      hand.head = o.winTile;
+      return { type, winTile: o.winTile, meldIndex: null, forceTsumo: false };
     }
-    retries++;
   }
-
-  throw new Error("条件を満たす問題が見つかりませんでした。条件を緩めてお試しください。");
+  return null;
 };
 
-type Block = { type: 'shuntsu' | 'koutsu' | 'janto', suit: string, start?: number, tile?: string, isNaki?: boolean, nakiType?: 'chi' | 'pon' | 'minkan' | 'ankan' };
+type Candidate = { riichiInput: string; tiles: string; suffix: string };
 
-type WaitKind = "tanki" | "nobetan" | "ryanmen" | "shanpon";
+// 鳴いた面子の表示（横向きの牌に「-」を付ける）。誰から鳴いたかで横向きの位置を変える
+//   チー: 上家から。鳴いた牌（3枚のどれか）を左端に横向き
+//   ポン・明槓: 上家=左端 / 対面=中央 / 下家=右端
+const formatCalledMeld = (m: Meld, tiles: string[]): string => {
+  const s = m.tile[1];
+  let order = tiles;
+  let side = 0;
+  if (m.naki === 'chi') {
+    const called = pick(tiles);
+    order = [called, ...tiles.filter((t, i) => i !== tiles.indexOf(called))];
+  } else {
+    side = pick([0, 1, tiles.length - 1]);
+  }
+  const before = order.slice(0, side + 1).map((t) => t[0]).join('');
+  const after = order.slice(side + 1).map((t) => t[0]).join('');
+  return `${before}${s}-${after ? `${after}${s}` : ''}`;
+};
 
-const buildCustomScoreProblemInner = (options: ScoreOptions) => {
-  let suitLimit: string | undefined = undefined;
-  let pool = ALL_TILES;
-  let forceDragon = false;
-  let forceShuntsu = false;
-  let forceKoutsuAll = false;  // 全面子を刻子に強制(対々和・混老頭・清老頭・字一色)
-  let forceAnkouCount = 0;     // 暗刻をちょうどN個要求(三暗刻=3, 四暗刻=4)
-  let forceAnkanCount = 0;     // 暗槓をちょうどN個要求(三槓子=3, 四槓子=4)
-  let forceChanta = false;     // 么九牌を絡めた順子にする(混全帯么九・純全帯么九)
+// 手牌を問題表示用・riichiライブラリ入力用の文字列にする
+const renderHand = (hand: Hand, win: WinChoice, isTsumo: boolean): Candidate | null => {
+  const all = [hand.head, hand.head, ...hand.melds.flatMap(meldTiles)];
+  if (maxSameTile(all) > 4) return null;
 
-  const mode = options.yakuFilterMode || "or";
-  let targetYakus: string[] = [];
-
-  if (options.yakuFilter && options.yakuFilter.length > 0) {
-    if (mode === "or") {
-      targetYakus = [pick(options.yakuFilter)];
+  const closed: string[] = [hand.head, hand.head];
+  let nakiInput = '', nakiVisual = '';
+  hand.melds.forEach((m) => {
+    const tiles = meldTiles(m);
+    const s = m.tile[1];
+    const nums = tiles.map((t) => t[0]).join('');
+    if (!m.naki) { closed.push(...tiles); return; }
+    if (m.naki === 'ankan') {
+      // riichiライブラリの仕様: 暗槓は「同じ牌2桁」で表す（4桁だと明槓扱い）。表示は両端を伏せ牌にする
+      nakiInput += `+${nums.slice(0, 2)}${s}`;
+      nakiVisual += `　0z${nums.slice(0, 2)}${s}0z`;
     } else {
-      targetYakus = options.yakuFilter;
-    }
-  }
-
-  const isGreenTarget = targetYakus.includes("緑一色");
-
-  if (targetYakus.length > 0) {
-    if (targetYakus.includes("清一色")) {
-      suitLimit = pick(NUM_SUITS);
-      pool = pool.filter(t => t[1] === suitLimit);
-    } else if (targetYakus.includes("混一色")) {
-      suitLimit = pick(NUM_SUITS);
-      pool = pool.filter(t => t[1] === suitLimit || t[1] === 'z');
-    } else if (targetYakus.includes("字一色")) {
-      pool = HONOR_TILES;
-      forceKoutsuAll = true;
-    } else if (isGreenTarget) {
-      pool = GREEN_TILES;
-    } else if (targetYakus.includes("清老頭")) {
-      pool = TERMINAL_TILES;
-      forceKoutsuAll = true;
-    } else if (targetYakus.includes("混老頭")) {
-      pool = YAOCHUU_TILES;
-      forceKoutsuAll = true;
-    } else if (targetYakus.includes("純全帯么九")) {
-      pool = TERMINAL_TILES;
-      forceChanta = true;
-    } else if (targetYakus.includes("混全帯么九")) {
-      pool = YAOCHUU_TILES;
-      forceChanta = true;
-    } else if (targetYakus.includes("断么九")) {
-      pool = TANYAO_TILES;
-    }
-    if (targetYakus.includes("役牌")) forceDragon = true;
-    if (targetYakus.includes("平和")) forceShuntsu = true;
-    if (targetYakus.includes("対々和")) forceKoutsuAll = true;
-    if (targetYakus.includes("三暗刻")) forceAnkouCount = 3;
-    if (targetYakus.includes("四暗刻")) forceAnkouCount = 4;
-    if (targetYakus.includes("三槓子")) forceAnkanCount = 3;
-    if (targetYakus.includes("四槓子")) forceAnkanCount = 4;
-  }
-
-  // --- 待ちタイプの決定(役の制約に応じて候補を絞り込む) ---
-  let waitTypePool: WaitKind[] = options.waitTypes && options.waitTypes.length > 0 ? [...options.waitTypes] : ["tanki", "ryanmen", "shanpon", "nobetan"];
-  const restrictWaitTo = (types: WaitKind[]) => {
-    const filtered = waitTypePool.filter(w => types.includes(w));
-    waitTypePool = filtered.length > 0 ? filtered : types;
-  };
-  const excludeWaitType = (types: WaitKind[]) => {
-    const filtered = waitTypePool.filter(w => !types.includes(w));
-    if (filtered.length > 0) waitTypePool = filtered;
-  };
-  // 暗刻/暗槓の個数を厳密に揃えたい役はロンでの明刻化を避けるためtanki固定
-  if (forceAnkouCount > 0 || forceAnkanCount > 0 || targetYakus.includes("二盃口")) {
-    restrictWaitTo(["tanki"]);
-  } else if (forceKoutsuAll || targetYakus.includes("大四喜")) {
-    restrictWaitTo(["tanki", "shanpon"]);
-  }
-  // 小三元/小四喜は雀頭を役牌固定にするためtankiだと待ち牌側と衝突するので除外
-  if (targetYakus.includes("小三元") || targetYakus.includes("小四喜")) excludeWaitType(["tanki"]);
-  // チャンタ系/緑一色はnobetanの雀頭側が么九牌・緑牌からズレるため除外
-  if (forceChanta || isGreenTarget) excludeWaitType(["nobetan"]);
-
-  const waitType = pick(waitTypePool);
-
-  // 順子のスート/開始位置(役の制約に応じて選ぶ)
-  const pickShuntsuSuit = (): string => isGreenTarget ? 's' : (suitLimit || pick(NUM_SUITS));
-  const pickShuntsuStart = (): number => {
-    if (forceChanta) return pick([1, 7]); // 123 or 789(么九牌を含む)
-    if (isGreenTarget) return pick([2, 6]); // 234s or 678s(緑牌のみ)
-    return randInt(1, 7);
-  };
-
-  const blocks: Block[] = [];
-  let winningTile = "";
-
-  if (waitType === "tanki") {
-    const t = pick(pool);
-    blocks.push({ type: 'janto', suit: t[1], tile: t });
-    winningTile = t;
-  } else if (waitType === "ryanmen") {
-    const s = pickShuntsuSuit();
-    const start = (forceChanta || isGreenTarget) ? pickShuntsuStart() : pick([2, 3, 4, 5, 6]);
-    blocks.push({ type: 'shuntsu', suit: s, start });
-    // 順子の両端いずれかをアガリ牌にする（中央を外すとカンチャンになるため避ける）
-    // 例: start側を外す→残りは[start+1,start+2]でstart/start+3待ちの両面
-    //     start+2側を外す→残りは[start,start+1]でstart-1/start+2待ちの両面
-    winningTile = Math.random() < 0.5 ? `${start}${s}` : `${start + 2}${s}`;
-  } else if (waitType === "shanpon") {
-    const t = pick(pool);
-    blocks.push({ type: 'koutsu', suit: t[1], tile: t });
-    winningTile = t;
-  } else if (waitType === "nobetan") {
-    const s = suitLimit || pick(NUM_SUITS);
-    const start = pick([2, 3, 4, 5, 6]);
-    blocks.push({ type: 'shuntsu', suit: s, start });
-    const jantoStart = Math.random() < 0.5 ? start - 1 : start + 3;
-    blocks.push({ type: 'janto', suit: s, tile: `${jantoStart}${s}` });
-    winningTile = `${jantoStart}${s}`;
-  }
-
-  const jantoCount = blocks.filter(b => b.type === 'janto').length;
-  let mentsuCount = blocks.filter(b => b.type !== 'janto').length;
-
-  if (jantoCount === 0) {
-    let t = pick(pool);
-    if (forceShuntsu) {
-      const nonYakuhai = pool.filter(x => !['5z', '6z', '7z', '1z', '2z', '3z', '4z'].includes(x));
-      t = nonYakuhai.length > 0 ? pick(nonYakuhai) : pick(ALL_TILES.filter(x => x[1] !== 'z'));
-    }
-    blocks.push({ type: 'janto', suit: t[1], tile: t });
-  }
-
-  mentsuCount = blocks.filter(b => b.type !== 'janto').length;
-
-  if (targetYakus.includes("二盃口")) {
-    // 4面子すべてを2種類の順子×2組で埋める(門前限定のためtankiに固定済み)
-    const used: { suit: string; start: number }[] = [];
-    while (used.length < 2) {
-      const s = pickShuntsuSuit();
-      const start = pickShuntsuStart();
-      if (!used.some(u => u.suit === s && u.start === start)) used.push({ suit: s, start });
-    }
-    used.forEach(u => {
-      for (let i = 0; i < 2; i++) {
-        if (mentsuCount < 4) {
-          blocks.push({ type: 'shuntsu', suit: u.suit, start: u.start });
-          mentsuCount++;
-        }
-      }
-    });
-  }
-
-  if (targetYakus.includes("三色同刻")) {
-    const n = targetYakus.includes("断么九") ? randInt(2, 8) : randInt(1, 9);
-    ['m', 'p', 's'].forEach(s => {
-      if (mentsuCount < 4) {
-        blocks.push({ type: 'koutsu', suit: s, tile: `${n}${s}` });
-        mentsuCount++;
-      }
-    });
-  }
-
-  if (targetYakus.includes("大三元")) {
-    DRAGON_TILES.forEach(d => {
-      if (mentsuCount < 4) {
-        blocks.push({ type: 'koutsu', suit: 'z', tile: d });
-        mentsuCount++;
-      }
-    });
-  } else if (targetYakus.includes("小三元")) {
-    const dragons = [...DRAGON_TILES];
-    const pairDragon = dragons.splice(randInt(0, dragons.length - 1), 1)[0];
-    dragons.forEach(d => {
-      if (mentsuCount < 4) {
-        blocks.push({ type: 'koutsu', suit: 'z', tile: d });
-        mentsuCount++;
-      }
-    });
-    const jb = blocks.find(b => b.type === 'janto');
-    if (jb) { jb.tile = pairDragon; jb.suit = 'z'; }
-  }
-
-  if (targetYakus.includes("大四喜")) {
-    WIND_TILES.forEach(w => {
-      if (mentsuCount < 4) {
-        blocks.push({ type: 'koutsu', suit: 'z', tile: w });
-        mentsuCount++;
-      }
-    });
-  } else if (targetYakus.includes("小四喜")) {
-    const winds = [...WIND_TILES];
-    const pairWind = winds.splice(randInt(0, winds.length - 1), 1)[0];
-    winds.forEach(w => {
-      if (mentsuCount < 4) {
-        blocks.push({ type: 'koutsu', suit: 'z', tile: w });
-        mentsuCount++;
-      }
-    });
-    const jb = blocks.find(b => b.type === 'janto');
-    if (jb) { jb.tile = pairWind; jb.suit = 'z'; }
-  }
-
-  if (targetYakus.includes("三色同順")) {
-    const start = targetYakus.includes("断么九") ? randInt(2, 6) : randInt(1, 7);
-    ['m', 'p', 's'].forEach(s => {
-      if (mentsuCount < 4) {
-         blocks.push({ type: 'shuntsu', suit: s, start });
-         mentsuCount++;
-      }
-    });
-  }
-
-  if (targetYakus.includes("一気通貫")) {
-    const s = suitLimit || pick(NUM_SUITS);
-    [1, 4, 7].forEach(start => {
-      if (mentsuCount < 4) {
-         blocks.push({ type: 'shuntsu', suit: s, start });
-         mentsuCount++;
-      }
-    });
-  }
-
-  if (targetYakus.includes("一盃口")) {
-    const s = suitLimit || pick(NUM_SUITS);
-    const start = targetYakus.includes("断么九") ? randInt(2, 6) : randInt(1, 7);
-    for(let i=0; i<2; i++) {
-      if (mentsuCount < 4) {
-         blocks.push({ type: 'shuntsu', suit: s, start });
-         mentsuCount++;
-      }
-    }
-  }
-
-  let koutsuPlaced = blocks.filter(b => b.type === 'koutsu').length;
-  const koutsuNeeded = forceAnkouCount + forceAnkanCount;
-  // 三暗刻(ちょうど3個)は残りの1面子が偶然刻子になると四暗刻(役満)に化けて
-  // 三暗刻自体がyakuから消えてしまう(riichiライブラリは役満確定後は通常役の判定を打ち切るため)ので、
-  // 4個目は明示的に順子にして刻子化を避ける
-  const capAnkouAtThree = forceAnkouCount === 3;
-
-  while (mentsuCount < 4) {
-    if (koutsuNeeded > koutsuPlaced) {
-      const t = pick(pool);
-      blocks.push({ type: 'koutsu', suit: t[1], tile: t });
-      koutsuPlaced++;
-    } else if (capAnkouAtThree && koutsuPlaced >= forceAnkouCount) {
-      blocks.push({ type: 'shuntsu', suit: pickShuntsuSuit(), start: randInt(1, 7) });
-    } else if (forceDragon && !blocks.some(b => b.tile && DRAGON_TILES.includes(b.tile))) {
-      const d = pick(DRAGON_TILES);
-      blocks.push({ type: 'koutsu', suit: 'z', tile: d });
-    } else if (forceKoutsuAll) {
-      const t = pick(pool);
-      blocks.push({ type: 'koutsu', suit: t[1], tile: t });
-    } else if (forceShuntsu) {
-      const s = suitLimit || pick(NUM_SUITS);
-      const start = randInt(1, 7);
-      blocks.push({ type: 'shuntsu', suit: s, start });
-    } else if (forceChanta || isGreenTarget) {
-      if (Math.random() < 0.6) {
-        blocks.push({ type: 'shuntsu', suit: pickShuntsuSuit(), start: pickShuntsuStart() });
-      } else {
-        const t = pick(pool);
-        blocks.push({ type: 'koutsu', suit: t[1], tile: t });
-      }
-    } else {
-      if (Math.random() < 0.6) {
-        const s = suitLimit || pick(NUM_SUITS);
-        const start = randInt(1, 7);
-        blocks.push({ type: 'shuntsu', suit: s, start });
-      } else {
-        const t = pick(pool);
-        blocks.push({ type: 'koutsu', suit: t[1], tile: t });
-      }
-    }
-    mentsuCount++;
-  }
-
-  // 三槓子/四槓子は暗槓をちょうどN個自動要求する(ユーザー指定の鳴きと合算)
-  const requestedNakiFromOptions = options.scoreNakiTypes ? [...options.scoreNakiTypes] : [];
-  for (let i = 0; i < forceAnkanCount; i++) requestedNakiFromOptions.push('ankan');
-  // 対々和/混老頭は全面子が刻子だが、4つとも暗刻になると四暗刻(役満)に化けてyakuから消えてしまうため
-  // 1つは明示的にポン(明刻)にして四暗刻化を防ぐ
-  if (targetYakus.includes("対々和") || targetYakus.includes("混老頭")) {
-    requestedNakiFromOptions.push('pon');
-  }
-
-  if (requestedNakiFromOptions.length > 0) {
-    const requestedNaki = requestedNakiFromOptions;
-    for (let i = 0; i < blocks.length; i++) {
-      if (blocks[i].type === 'janto') continue;
-      if (waitType === "nobetan" && i <= 1) continue;
-      if (i === 0) continue;
-
-      if (requestedNaki.length > 0) {
-        const shuntsuNakis = requestedNaki.filter(r => r === 'chi');
-        const koutsuNakis = requestedNaki.filter(r => r !== 'chi');
-        
-        if (blocks[i].type === 'shuntsu' && shuntsuNakis.length > 0) {
-           blocks[i].isNaki = true;
-           blocks[i].nakiType = 'chi';
-           requestedNaki.splice(requestedNaki.indexOf('chi'), 1);
-        } else if (blocks[i].type === 'koutsu' && koutsuNakis.length > 0) {
-           blocks[i].isNaki = true;
-           const type = pick(koutsuNakis) as 'pon' | 'minkan' | 'ankan';
-           blocks[i].nakiType = type;
-           requestedNaki.splice(requestedNaki.indexOf(type), 1);
-           if (type === 'ankan') {
-             // 暗槓は高符数（32符）を狙うため么九牌に強制する
-             let yaochuuPool = YAOCHUU_TILES.filter(t => pool.includes(t));
-             if (yaochuuPool.length === 0) {
-               yaochuuPool = suitLimit ? YAOCHUU_TILES.filter(t => t[1] === suitLimit || t[1] === 'z') : YAOCHUU_TILES;
-             }
-             if (yaochuuPool.length > 0) {
-               const forcedTile = pick(yaochuuPool);
-               blocks[i].tile = forcedTile;
-               blocks[i].suit = forcedTile[1];
-             }
-           }
-        }
-      }
-    }
-    if (requestedNaki.length > 0) {
-      return { riichiInput: "", formattedTenpai: "", suffix: "" };
-    }
-  }
-
-  // 牌の物理的な妥当性チェック(同一牌は最大4枚)。
-  // 役牌の刻子強制や么九牌限定プールなど、各ブロックが独立にpool内から乱択されるため、
-  // 雀頭/ターゲット/残り面子が既に確定した刻子と同じ牌を偶然引いて4枚を超えることがある。
-  // 超過していたらこの手牌は不成立として棄却し、呼び出し元のリトライに委ねる。
-  const tileUsage: Record<string, number> = {};
-  for (const b of blocks) {
-    let bt: string[];
-    if (b.type === 'shuntsu') {
-      bt = [`${b.start}${b.suit}`, `${b.start! + 1}${b.suit}`, `${b.start! + 2}${b.suit}`];
-    } else if (b.type === 'janto') {
-      bt = [b.tile!, b.tile!];
-    } else {
-      bt = [b.tile!, b.tile!, b.tile!];
-      if (b.nakiType === 'minkan' || b.nakiType === 'ankan') bt.push(b.tile!);
-    }
-    for (const t of bt) tileUsage[t] = (tileUsage[t] || 0) + 1;
-  }
-  if (Object.values(tileUsage).some(c => c > 4)) {
-    return { riichiInput: "", formattedTenpai: "", suffix: "" };
-  }
-
-  const closedTiles: string[] = [];
-  let nakiStr = "";
-  let nakiVisualStr = "";
-  // アガリ牌をどこかのブロックから間引けたか(間引けないと14枚のはずが15枚になり不正な手牌になる)
-  let winningTileReduced = false;
-
-  blocks.forEach((b, i) => {
-    let blockTiles: string[] = [];
-    if (b.type === 'shuntsu') {
-      blockTiles = [`${b.start}${b.suit}`, `${b.start! + 1}${b.suit}`, `${b.start! + 2}${b.suit}`];
-    } else {
-      blockTiles = [b.tile!, b.tile!, b.tile!];
-      if (b.type === 'janto') blockTiles = [b.tile!, b.tile!];
-      if (b.nakiType === 'minkan' || b.nakiType === 'ankan') blockTiles.push(b.tile!);
-    }
-
-    if (i === 0 || (waitType === 'nobetan' && i === 1)) {
-      const winIdx = blockTiles.indexOf(winningTile);
-      if (winIdx !== -1) {
-        blockTiles.splice(winIdx, 1);
-        closedTiles.push(...blockTiles);
-        winningTileReduced = true;
-        return;
-      }
-    }
-
-    if (b.isNaki) {
-      const suit = blockTiles[0].substring(1);
-      if (b.nakiType === 'chi') {
-        nakiStr += `+${blockTiles[0][0]}${blockTiles[1][0]}${blockTiles[2][0]}${suit}`;
-        nakiVisualStr += `　${blockTiles[0]}-${blockTiles[1][0]}${blockTiles[2][0]}${suit}`;
-      } else if (b.nakiType === 'pon') {
-        nakiStr += `+${blockTiles[0][0]}${blockTiles[1][0]}${blockTiles[2][0]}${suit}`;
-        nakiVisualStr += `　${blockTiles[0]}-${blockTiles[1][0]}${blockTiles[2][0]}${suit}`;
-      } else if (b.nakiType === 'minkan') {
-        nakiStr += `+${blockTiles[0][0]}${blockTiles[1][0]}${blockTiles[2][0]}${blockTiles[3][0]}${suit}`;
-        nakiVisualStr += `　${blockTiles[0]}-${blockTiles[1][0]}${blockTiles[2][0]}${blockTiles[3][0]}${suit}`;
-      } else if (b.nakiType === 'ankan') {
-        // riichiライブラリの仕様: 暗槓は「同じ牌2桁」の省略記法で表現する(4桁だと明槓と誤認識される)
-        nakiStr += `+${blockTiles[0][0]}${blockTiles[1][0]}${suit}`;
-        nakiVisualStr += `　0z${blockTiles[0][0]}${blockTiles[1][0]}${suit}0z`;
-      }
-    } else {
-      closedTiles.push(...blockTiles);
+      nakiInput += `+${nums}${s}`;
+      nakiVisual += `　${formatCalledMeld(m, tiles)}`;
     }
   });
+  const winIdx = closed.indexOf(win.winTile);
+  if (winIdx === -1) return null;
+  closed.splice(winIdx, 1);
 
-  // アガリ牌がどのブロックからも間引けていない場合、手牌が1枚多い不正な状態なので棄却する
-  // (雀頭の牌を役牌/風牌で上書きする役(小三元・小四喜)などで、上書き後の牌がwinningTileと
-  //  一致せずi===0/1判定をすり抜けるケースがあるための保険)
-  if (!winningTileReduced) {
-    return { riichiInput: "", formattedTenpai: "", suffix: "" };
+  // 両面・ノベタンは本当に2種以上の待ちになっているか（反対側の牌を4枚使い切っていると単騎と同じになる）
+  if (win.type === 'ryanmen' || win.type === 'nobetan') {
+    const used = tilesToCounts(all);
+    used[tileToIndex(win.winTile)]--;
+    const waits = calculateWaits(closed).filter((t) => used[tileToIndex(t)] < 4);
+    if (waits.length < 2) return null;
   }
 
-  const isTsumo = Math.random() < 0.5;
-  const formattedTenpai = formatTilesArray(closedTiles) + nakiVisualStr;
+  const closedStr = formatTilesArray(closed);
   // riichiライブラリの仕様: アガリ牌を素で連結=ツモ、"+アガリ牌"で区切る=ロン
-  // (副露がある場合はアガリ牌を独立した"+"区切りにしないと副露側の記法まで壊れる)
-  const riichiInput = isTsumo
-    ? formatTilesArray(closedTiles) + winningTile + nakiStr
-    : formatTilesArray(closedTiles) + `+${winningTile}` + nakiStr;
-
-  return {
-    riichiInput,
-    formattedTenpai,
-    suffix: `${winningTile} ${isTsumo ? 'ツモ' : 'ロン'}`
-  };
+  const riichiInput = closedStr + (isTsumo ? win.winTile : `+${win.winTile}`) + nakiInput;
+  return { riichiInput, tiles: closedStr + nakiVisual, suffix: `${win.winTile} ${isTsumo ? 'ツモ' : 'ロン'}` };
 };
 
-// --- 点数計算問題 ---
-export const generateScoreProblem = (options: ScoreOptions) => {
-  let retries = 0;
+// 七対子（使える牌の条件つき）
+const buildChiitoi = (prof: Profile): { tiles: string[]; win: string } => {
+  const pool = ALL_TILES.filter(prof.tileOk);
+  const pairs = shuffle(pool).slice(0, 7);
+  if (pairs.length < 7) fail();
+  if (prof.needHonor && !pairs.some(isHonor)) fail();
+  const win = pick(pairs);
+  const tiles = pairs.flatMap((t) => [t, t]);
+  tiles.splice(tiles.indexOf(win), 1);
+  return { tiles, win };
+};
 
-  while (retries < MAX_RETRIES) {
-    try {
-      // 七対子・国士無双・九蓮宝燈はBlock[]構成に乗らないため専用ビルダーで直接生成する
-      let isChiitoi = false;
-      let isKokushi = false;
-      let isChuuren = false;
-      const specialYakuCount = options.yakuFilter.length;
-      if (specialYakuCount > 0) {
-        const specialCandidates: ("chiitoi" | "kokushi" | "chuuren")[] = [];
-        if (options.yakuFilter.includes("七対子")) specialCandidates.push("chiitoi");
-        if (options.yakuFilter.includes("国士無双")) specialCandidates.push("kokushi");
-        if (options.yakuFilter.includes("九蓮宝燈")) specialCandidates.push("chuuren");
-        // 該当する専用ビルダー役がyakuFilter中に占める割合の確率で、その中から1つを公平に選ぶ
-        // (specialCandidates.length === specialYakuCountなら常に専用ビルダー経由になる)
-        if (specialCandidates.length > 0 && Math.random() < specialCandidates.length / specialYakuCount) {
-          const chosen = pick(specialCandidates);
-          isChiitoi = chosen === "chiitoi";
-          isKokushi = chosen === "kokushi";
-          isChuuren = chosen === "chuuren";
-        }
-      }
+// 国士無双: 半分は十三面待ち、半分は単騎待ち
+const buildKokushi = (): { tiles: string[]; win: string } => {
+  if (Math.random() < 0.5) return { tiles: [...YAOCHUU_TILES], win: pick(YAOCHUU_TILES) };
+  const win = pick(YAOCHUU_TILES);
+  const rest = YAOCHUU_TILES.filter((t) => t !== win);
+  return { tiles: [...rest, pick(rest)], win };
+};
 
-      if (isChiitoi || isKokushi || isChuuren) {
-         if (options.waitTypes && options.waitTypes.length > 0 && !options.waitTypes.includes("tanki")) {
-             retries++; continue;
-         }
-         const winningHand = isChiitoi ? buildChiitoiHand(true) : isKokushi ? buildKokushiHand() : buildChuurenHand();
-         const lastTile = winningHand[winningHand.length - 1];
-         const tenpaiHandArr = [...winningHand];
-         tenpaiHandArr.pop();
-         
-         const formattedTenpai = formatTilesArray(tenpaiHandArr);
-         const isTsumo = Math.random() < 0.5;
-         const suffix = `${lastTile} ${isTsumo ? 'ツモ' : 'ロン'}`;
-         // riichiライブラリの仕様: アガリ牌を素で連結=ツモ、"+アガリ牌"で区切る=ロン
-         const riichiInput = isTsumo ? formattedTenpai + lastTile : formattedTenpai + `+${lastTile}`;
+// 九蓮宝燈: 半分は純正形（1112345678999の九面待ち）、半分は1つ欠けた単騎形
+const buildChuuren = (): { tiles: string[]; win: string } => {
+  const s = pick(NUM_SUITS);
+  const base = [1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9];
+  if (Math.random() < 0.5) return { tiles: base.map((n) => `${n}${s}`), win: `${randInt(1, 9)}${s}` };
+  const missing = randInt(2, 8);
+  const present = base.filter((n) => n !== missing);
+  return { tiles: [...present, pick([2, 3, 4, 5, 6, 7, 8].filter((n) => n !== missing))].map((n) => `${n}${s}`), win: `${missing}${s}` };
+};
 
-         const riichi = new Riichi(riichiInput);
-         riichi.disableWyakuman(); // 日本プロ麻雀協会ルール: 純正九蓮宝燈・国士無双十三面待ち等もダブル役満ではなく役満扱い
-         const calcResult = riichi.calc();
-         if (calcResult.error) { retries++; continue; }
+const specialCandidate = (tiles: string[], win: string): Candidate => {
+  const isTsumo = Math.random() < 0.5;
+  const str = formatTilesArray(tiles);
+  return { riichiInput: str + (isTsumo ? win : `+${win}`), tiles: str, suffix: `${win} ${isTsumo ? 'ツモ' : 'ロン'}` };
+};
 
-         const han = calcResult.han || 0;
-         const fu = calcResult.fu || 0;
-         const yaku = calcResult.yaku ? Object.keys(calcResult.yaku).join(', ') : '';
-         const points = calcResult.ten;
-         // 役満はhan/fuが常に0で返るため(倍率とten/nameは正しく入る)、fu/han範囲チェックはスキップする
-         const isYakuman = (calcResult.yakuman || 0) > 0;
+const CHIITOI_FRIENDLY = ["断么九", "混一色", "清一色", "混老頭", "字一色"];
 
-         if (!isYakuman && (fu < options.minFu || fu > options.maxFu)) { retries++; continue; }
-         if (!isYakuman && (han < options.minHan || han > options.maxHan)) { retries++; continue; }
+// 1回分の候補を作る（条件に合わなければ BuildFailed）
+// おまかせ鳴き: 3割強は門前、それ以外はチー・ポン中心に1〜3個
+const randomNaki = (menzenOnly: boolean): NakiKind[] => {
+  if (Math.random() < 0.35) return [];
+  if (menzenOnly) return Math.random() < 0.4 ? ['ankan'] : [];
+  const count = pick([1, 1, 1, 2, 2, 3]);
+  return Array.from({ length: count }, () => pick(['chi', 'chi', 'chi', 'pon', 'pon', 'pon', 'minkan', 'ankan', 'ankan'] as const));
+};
 
-         if (options.yakuFilter.length > 0 && calcResult.yaku) {
-           const resultYakuNames = Object.keys(calcResult.yaku);
-           const mode = options.yakuFilterMode || "or";
-           let hasMatch = false;
-           if (mode === "or") {
-             hasMatch = options.yakuFilter.some(y => resultYakuNames.some(ry => ry.includes(y)));
-           } else {
-             hasMatch = options.yakuFilter.every(y => resultYakuNames.some(ry => ry.includes(y)));
-           }
-           if (!hasMatch) { retries++; continue; }
-         }
-         const answer = isYakuman
-           ? `${points}点（${calcResult.name || '役満'}）`
-           : `${points}点（${fu}符${han}翻　${yaku}）`;
-         return { tiles: formattedTenpai, suffix, answer };
-      }
+const nakiModeOf = (o: ScoreOptions) =>
+  o.nakiMode ?? ((o.scoreNakiTypes?.length ?? 0) > 0 || (o.scoreNakiPatterns?.length ?? 0) > 0 ? "required" : "none");
+const requiredNaki = (o: ScoreOptions): NakiKind[] =>
+  o.scoreNakiPatterns && o.scoreNakiPatterns.length > 0 ? pick(o.scoreNakiPatterns) : o.scoreNakiTypes ?? [];
 
-      const p = buildCustomScoreProblemInner(options);
-      
-      if (!p.riichiInput) {
-        retries++;
-        continue;
-      }
+const buildCandidate = (targets: string[], options: ScoreOptions): Candidate => {
+  const nakiMode = nakiModeOf(options);
+  const naki = nakiMode === "required" ? requiredNaki(options)
+    : nakiMode === "random" ? randomNaki(targets.some((y) => MENZEN_ONLY.includes(y))) : [];
+  const waitTypes: WaitKind[] = options.waitTypes && options.waitTypes.length > 0
+    ? options.waitTypes : ["tanki", "ryanmen", "shanpon", "nobetan"];
 
-      const riichi = new Riichi(p.riichiInput);
-      riichi.disableWyakuman(); // 日本プロ麻雀協会ルール: 四暗刻単騎・大四喜等もダブル役満ではなく役満扱い
-      const calcResult = riichi.calc();
+  if (targets.includes("国士無双")) { const k = buildKokushi(); return specialCandidate(k.tiles, k.win); }
+  if (targets.includes("九蓮宝燈")) { const c = buildChuuren(); return specialCandidate(c.tiles, c.win); }
 
-      if (calcResult.error) { retries++; continue; }
+  const prof = buildProfile(targets);
+  const chiitoiOk = (nakiMode !== "required" || naki.length === 0) && waitTypes.includes("tanki") && targets.every((y) => CHIITOI_FRIENDLY.includes(y));
+  const useChiitoi = targets.includes("七対子")
+    || (chiitoiOk && targets.length > 0 && Math.random() < (targets.includes("混老頭") ? 0.4 : 0.2));
+  if (useChiitoi) { const c = buildChiitoi(prof); return specialCandidate(c.tiles, c.win); }
 
-      const han = calcResult.han || 0;
-      const fu = calcResult.fu || 0;
-      const yaku = calcResult.yaku ? Object.keys(calcResult.yaku).join(', ') : '';
-      const points = calcResult.ten;
-      // 役満はhan/fuが常に0で返るため(倍率とten/nameは正しく入る)、fu/han範囲チェックはスキップする
-      const isYakuman = (calcResult.yakuman || 0) > 0;
+  const hand = buildHand(targets, prof, naki, options.preferYaochuKan);
+  const allowed = targets.includes("平和") ? waitTypes.filter((w) => w === 'ryanmen') : waitTypes;
+  const win = chooseWait(hand, prof, allowed) ?? fail();
 
-      if (!isYakuman && (fu < options.minFu || fu > options.maxFu)) { retries++; continue; }
-      if (!isYakuman && (han < options.minHan || han > options.maxHan)) { retries++; continue; }
-
-      if (options.yakuFilter.length > 0 && calcResult.yaku) {
-        const resultYakuNames = Object.keys(calcResult.yaku);
-        const mode = options.yakuFilterMode || "or";
-        let hasMatch = false;
-        if (mode === "or") {
-          hasMatch = options.yakuFilter.some(y => resultYakuNames.some(ry => ry.includes(y)));
-        } else {
-          hasMatch = options.yakuFilter.every(y => resultYakuNames.some(ry => ry.includes(y)));
-        }
-        if (!hasMatch) { retries++; continue; }
-      }
-
-      const answer = isYakuman
-        ? `${points}点（${calcResult.name || '役満'}）`
-        : `${points}点（${fu}符${han}翻　${yaku}）`;
-      return {
-        tiles: p.formattedTenpai,
-        suffix: p.suffix,
-        answer
-      };
-    } catch {
-      retries++;
-    }
+  // 対々和系は全部暗刻だと四暗刻（役満）になりやすいので、四暗刻狙いでなければ1つポンにする
+  if (prof.allKoutsu && !prof.menzenOnly && !targets.includes("四暗刻") && !hand.melds.some((m) => m.naki && m.naki !== 'ankan')
+    && Math.random() < 0.7) {
+    const c = hand.melds.filter((m, i) => !m.naki && !m.concealed && i !== win.meldIndex);
+    if (c.length > 0) pick(c).naki = 'pon';
   }
 
-  throw new Error("条件を満たす問題が見つかりませんでした。条件を緩めてお試しください。");
+  const isTsumo = win.forceTsumo || Math.random() < 0.5;
+  return renderHand(hand, win, isTsumo) ?? fail();
+};
+
+type RiichiResult = {
+  error?: boolean; isAgari?: boolean; ten: number; han: number; fu: number; yakuman: number;
+  yaku: Record<string, string>; name: string; ko: number[];
+};
+
+const yakuMatches = (yakuNames: string[], filter: string[], mode: "or" | "and") => {
+  const hit = (y: string) => yakuNames.some((name) => name.includes(y));
+  return mode === "or" ? filter.some(hit) : filter.every(hit);
+};
+
+// 申告形式の点数（子のロン: 3900 / 子のツモ: 1000・2000）
+const formatPoints = (r: RiichiResult, isTsumo: boolean) =>
+  isTsumo ? `${r.ko[1]}・${r.ko[0]}` : `${r.ten}`;
+
+export const generateScoreProblem = (options: ScoreOptions): GeneratedProblem => {
+  const ruleInput = { ...options, scoreNakiTypes: nakiModeOf(options) === "required" ? options.scoreNakiTypes : [] };
+  const conflict = describeScoreConflict(ruleInput);
+  if (conflict) throw new Error(conflict);
+
+  const mode = options.yakuFilterMode ?? "or";
+  const filter = options.yakuFilter;
+  // ORのときは、今の設定で成立しうる役だけを狙う
+  const orTargets = filter.filter((y) => yakuIssue(y, ruleInput) === null);
+  const startedAt = Date.now();
+
+  for (let attempts = 0; withinBudget(startedAt, attempts); attempts++) {
+    // ORなら毎回どれか1つの役を狙う。ANDなら全部
+    const targets = filter.length === 0 ? [] : mode === "or" ? [pick(orTargets)] : filter;
+    let cand: Candidate;
+    try {
+      cand = buildCandidate(targets, options);
+    } catch (e) {
+      if (e instanceof BuildFailed) continue;
+      throw e;
+    }
+
+    const riichi = new Riichi(cand.riichiInput);
+    riichi.disableWyakuman(); // 純正九蓮宝燈・国士十三面・四暗刻単騎なども役満（1倍）として扱う
+    const r = riichi.calc() as RiichiResult;
+    if (r.error || !r.isAgari || !r.ten) continue;
+    const yakuNames = Object.keys(r.yaku ?? {});
+    if (yakuNames.length === 0) continue;
+    const isYakuman = r.yakuman > 0;
+    if (r.yakuman > 1) continue; // 役満の複合は出題しない
+
+    // 役満は符・翻の範囲の対象外
+    if (!isYakuman && (r.fu < options.minFu || r.fu > options.maxFu)) continue;
+    if (!isYakuman && (r.han < options.minHan || r.han > options.maxHan)) continue;
+    if (filter.length > 0 && !yakuMatches(yakuNames, filter, mode)) continue;
+    // 役を指定していないときに役満が出ると難易度が跳ねるので避ける
+    if (filter.length === 0 && isYakuman) continue;
+
+    const isTsumo = cand.suffix.endsWith('ツモ');
+    const answer = isYakuman
+      ? `${formatPoints(r, isTsumo)}点（役満　${yakuNames.join(', ')}）`
+      : `${formatPoints(r, isTsumo)}点（${r.fu}符${r.han}翻${r.name ? `・${r.name}` : ''}　${yakuNames.join(', ')}）`;
+    return { tiles: cand.tiles, suffix: cand.suffix, answer };
+  }
+
+  throw new Error("条件を満たす問題が見つかりませんでした。条件（役・符・翻・鳴き）を緩めてお試しください。");
 };
